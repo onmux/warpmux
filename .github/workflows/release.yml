@@ -1,0 +1,166 @@
+name: warpmux Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            archive_ext: tar.gz
+            build_mode: cmake
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            archive_ext: tar.gz
+            build_mode: cmake
+          - os: macos-latest
+            target: macos-arm64
+            archive_ext: tar.gz
+            build_mode: cmake
+          - os: windows-latest
+            target: windows-x86_64
+            archive_ext: zip
+            build_mode: mingw
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake ninja-build git golang-go pkg-config
+
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: brew install cmake git go pkg-config
+
+      - name: Setup MSYS2 UCRT64 (Windows)
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-make
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-go
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-pkgconf
+
+      - name: Cache third_party dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            third_party/boringssl
+            third_party/nghttp2
+            third_party/nghttp3
+            third_party/ngtcp2
+            third_party/lwip
+          key: tp-${{ matrix.target }}-${{ hashFiles('scripts/fetch_deps.sh') }}
+
+      - name: Fetch and build third_party dependencies (POSIX)
+        if: runner.os != 'Windows'
+        run: bash scripts/fetch_deps.sh
+
+      - name: Fetch and build third_party dependencies (Windows)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: bash scripts/fetch_deps.sh
+
+      - name: Build & test (CMake - Linux / macOS)
+        if: matrix.build_mode == 'cmake'
+        run: |
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+          ctest --test-dir build --output-on-failure
+
+      - name: Build & test (MinGW - Windows)
+        if: matrix.build_mode == 'mingw'
+        shell: msys2 {0}
+        run: |
+          mingw32-make -j4
+          mingw32-make test
+
+      - name: Package release archive (POSIX)
+        if: runner.os != 'Windows'
+        run: |
+          set -euo pipefail
+          STAGE="dist/warpmux-${{ matrix.target }}"
+          mkdir -p "${STAGE}/licenses" dist
+          cp build/warpmux LICENSE NOTICE THIRD_PARTY.md "${STAGE}/"
+          chmod +x "${STAGE}/warpmux"
+          for lib in boringssl nghttp2 nghttp3 ngtcp2 lwip; do
+            for f in "third_party/${lib}/LICENSE" "third_party/${lib}/COPYING"; do
+              if [[ -f "${f}" ]]; then
+                cp "${f}" "${STAGE}/licenses/${lib}-$(basename "${f}")"
+              fi
+            done
+          done
+          ASSET="warpmux-${{ matrix.target }}.tar.gz"
+          tar -czf "dist/${ASSET}" -C "${STAGE}" .
+          (cd dist && (sha256sum "${ASSET}" || shasum -a 256 "${ASSET}") > "${ASSET}.sha256")
+
+      - name: Package release archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $stage = "dist/warpmux-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "$stage/licenses" | Out-Null
+          Copy-Item warpmux.exe, LICENSE, NOTICE, THIRD_PARTY.md "$stage/"
+          foreach ($lib in @("boringssl","nghttp2","nghttp3","ngtcp2","lwip")) {
+            foreach ($name in @("LICENSE","COPYING")) {
+              $src = "third_party/$lib/$name"
+              if (Test-Path $src) {
+                Copy-Item $src "$stage/licenses/$lib-$name"
+              }
+            }
+          }
+          $asset = "warpmux-${{ matrix.target }}.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/$asset" -Force
+          $hash = (Get-FileHash "dist/$asset" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $asset" | Out-File -Encoding ascii "dist/$asset.sha256"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: warpmux-${{ matrix.target }}
+          path: |
+            dist/warpmux-${{ matrix.target }}.${{ matrix.archive_ext }}
+            dist/warpmux-${{ matrix.target }}.${{ matrix.archive_ext }}.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          ls -lh
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

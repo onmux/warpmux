@@ -1,0 +1,10 @@
+WarpMux
+Copyright 2026 onmux (https://github.com/onmux/warpmux)
+
+This product includes software developed by onmux
+(https://github.com/onmux/warpmux).
+
+Third-party libraries and their respective licenses are documented in
+THIRD_PARTY.md. If you redistribute compiled binaries that statically link
+third-party libraries (such as BoringSSL, ngtcp2, nghttp3, nghttp2, or lwIP),
+include the corresponding upstream license texts with your distribution.

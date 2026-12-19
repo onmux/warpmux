@@ -1,0 +1,24 @@
+# Build outputs
+*.o
+*.a
+*.dll
+*.so
+*.dylib
+*.exe
+warpmux
+test_suite
+build/
+
+# Local identity and caches
+warpmux.toml
+warpmux-masque.toml
+.warpmux-last-conn.json
+last-conn.json
+*.log
+
+# Vendored third-party libraries (see THIRD_PARTY.md)
+third_party/boringssl/
+third_party/nghttp2/
+third_party/nghttp3/
+third_party/ngtcp2/
+third_party/lwip/
