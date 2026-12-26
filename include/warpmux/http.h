@@ -27,6 +27,7 @@ typedef struct {
 
 typedef struct {
     int      status;
+    char    *location;
     uint8_t *body;
     size_t   body_len;
 } wm_http_resp_t;
@@ -38,6 +39,18 @@ void       wm_http_resp_free(wm_http_resp_t *resp);
 wm_error_t wm_api_register_warp(bool masque, const char *connect_ip, bool insecure,
                                 const wm_upstream_t *up, const wm_frag_cfg_t *frag,
                                 wm_identity_t *out_id);
+wm_error_t wm_api_register_warp_jwt(bool masque, const char *connect_ip, bool insecure,
+                                    const char *cf_access_jwt,
+                                    const wm_upstream_t *up, const wm_frag_cfg_t *frag,
+                                    wm_identity_t *out_id);
+bool       wm_zt_extract_token(const char *input, char *out, size_t cap);
+wm_error_t wm_zt_fetch_jwt_service_token(const char *team,
+                                         const char *client_id,
+                                         const char *client_secret,
+                                         bool insecure,
+                                         const wm_upstream_t *up,
+                                         const wm_frag_cfg_t *frag,
+                                         char *jwt_out, size_t jwt_cap);
 wm_error_t wm_api_ensure_masque_cert(wm_identity_t *id, const char *cfg_path,
                                      const char *connect_ip, bool insecure,
                                      const wm_upstream_t *up, const wm_frag_cfg_t *frag);

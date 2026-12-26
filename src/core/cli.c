@@ -1,4 +1,7 @@
 #include "warpmux/cli.h"
+#include "warpmux/config.h"
+#include "warpmux/http.h"
+#include "warpmux/net.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -199,6 +202,11 @@ void wm_cli_usage(void) {
         "  --wg-test             WG handshake test\n"
         "  --probe-test          scan MASQUE /24 peers\n"
         "  --register-test       register WARP account\n"
+        "  --zero-trust, --zt    enroll device via Cloudflare Zero Trust\n"
+        "  --zt-team <team>      Zero Trust team name\n"
+        "  --zt-client-id <id>   Zero Trust Service Token Client ID\n"
+        "  --zt-client-secret <s> Zero Trust Service Token Client Secret\n"
+        "  --zt-token <jwt|url>  Zero Trust JWT or com.cloudflare.warp:// URL\n"
         "  --trace-test          fetch /cdn-cgi/trace\n"
         "  --keygen-test         check local keygen\n"
         "  --doh-test <domain>   test DoH resolution\n"
@@ -453,6 +461,7 @@ static void menu_reset_defaults(void) {
     wm_env_set("WARPMUX_PROXY_MODE", "mixed");
     wm_env_set("WARPMUX_IP", "v4");
     wm_env_set("WARPMUX_LOG_LEVEL", "info");
+    wm_env_set("WARPMUX_ZERO_TRUST", "0");
 }
 
 static void menu_print_status_header(bool serve_only) {
@@ -486,10 +495,15 @@ static void menu_print_status_header(bool serve_only) {
         }
     }
     menu_env_or("WARPMUX_MASQUE_SNI", "default", sni, sizeof(sni));
+    bool is_zt_mode = wm_env_flag("WARPMUX_ZERO_TRUST");
     if (strcmp(proto, "masque") == 0) {
-        menu_env_or("WARPMUX_MASQUE_CONFIG", "warpmux-masque.toml", cfg, sizeof(cfg));
+        menu_env_or("WARPMUX_MASQUE_CONFIG",
+                    is_zt_mode ? "warpmux-masque-zt.toml" : "warpmux-masque.toml",
+                    cfg, sizeof(cfg));
     } else {
-        menu_env_or("WARPMUX_CONFIG", "warpmux.toml", cfg, sizeof(cfg));
+        menu_env_or("WARPMUX_CONFIG",
+                    is_zt_mode ? "warpmux-zt.toml" : "warpmux.toml",
+                    cfg, sizeof(cfg));
     }
     menu_env_or("WARPMUX_LOG_LEVEL", "info", logl, sizeof(logl));
     menu_env_or("WARPMUX_NOIZE", "off", noize, sizeof(noize));
@@ -505,7 +519,7 @@ static void menu_print_status_header(bool serve_only) {
     printf("\n================================================\n");
     printf("  warpmux v%s - WARP Console\n", WARPMUX_VERSION);
     printf("================================================\n");
-    printf("Config   : %s\n", s_cfg);
+    printf("Config   : %s (%s)\n", s_cfg, is_zt_mode ? "Zero Trust" : "Consumer");
     printf("Mode     : %s (%s)\n", mode_lbl, ipfam);
     char pmode[16];
     menu_env_or("WARPMUX_PROXY_MODE", "mixed", pmode, sizeof(pmode));
@@ -840,7 +854,7 @@ static void menu_network_log(void) {
 
 static int menu_tools(bool *masque_h3_test, bool *masque_h2_test, bool *wg_test,
                       bool *probe_test, bool *register_test, bool *trace_test,
-                      bool *keygen_test) {
+                      bool *keygen_test, bool *zero_trust) {
     char line[32];
     printf("\n--- Tools & Diagnostics ---\n");
     printf("(0 or 'back' to return)\n");
@@ -850,6 +864,7 @@ static int menu_tools(bool *masque_h3_test, bool *masque_h2_test, bool *wg_test,
     printf("  [4] Probe Gateways  Scan /24 peers\n");
     printf("  [5] Register WARP   New identity\n");
     printf("  [6] Trace Check     WARP status\n");
+    (void)zero_trust;
     printf("  [7] Keygen Check    Local key test\n");
     printf("  [0] Back to Main Menu\n");
     printf("Select [0-7]: ");
@@ -886,6 +901,228 @@ static void menu_help(void) {
     }
 }
 
+
+static void menu_zt_normalize_team(const char *raw, char *out, size_t cap) {
+    out[0] = '\0';
+    if (raw == NULL || cap < 2) return;
+    while (*raw == ' ' || *raw == '\t') raw++;
+    if (strncmp(raw, "https://", 8) == 0) raw += 8;
+    else if (strncmp(raw, "http://", 7) == 0) raw += 7;
+    size_t n = 0;
+    while (raw[n] != '\0' && raw[n] != '/' && raw[n] != '?' && raw[n] != ' ' && n + 1 < cap) {
+        out[n] = raw[n];
+        n++;
+    }
+    out[n] = '\0';
+    const char *suf = ".cloudflareaccess.com";
+    size_t slen = strlen(suf);
+    if (n > slen && strcmp(out + n - slen, suf) == 0) {
+        out[n - slen] = '\0';
+    }
+}
+
+static void menu_zt_do_enroll(bool use_service_token, bool is_masque, const char *cfg_path) {
+    char team_raw[256] = {0};
+    char team[128] = {0};
+    char cid[256] = {0};
+    char csec[512] = {0};
+    char input_buf[4096] = {0};
+    char jwt[4096] = {0};
+
+    wm_error_t nerr = wm_net_init();
+    if (nerr.code != WM_OK) {
+        printf("  Network init error: %s\n", nerr.message);
+        menu_pause();
+        return;
+    }
+
+    if (use_service_token) {
+        printf("\n--- Zero Trust: Service Token Enrollment ---\n");
+        printf("(Credentials are cleared from memory and never saved or logged.)\n");
+        printf("Team name (<team>.cloudflareaccess.com): ");
+        fflush(stdout);
+        if (!menu_read_line(team_raw, sizeof(team_raw))) return;
+        if (menu_nav_check(team_raw) != 0) return;
+        menu_zt_normalize_team(team_raw, team, sizeof(team));
+        if (team[0] == '\0') {
+            printf("  Error: team name cannot be empty.\n");
+            menu_pause();
+            return;
+        }
+        printf("CF-Access-Client-Id     : ");
+        fflush(stdout);
+        if (!menu_read_line(cid, sizeof(cid)) || cid[0] == '\0') {
+            printf("  Canceled (empty Client ID).\n");
+            goto done;
+        }
+        printf("CF-Access-Client-Secret : ");
+        fflush(stdout);
+        if (!menu_read_line(csec, sizeof(csec)) || csec[0] == '\0') {
+            printf("  Canceled (empty Client Secret).\n");
+            goto done;
+        }
+        printf("Exchanging Service Token with https://%s.cloudflareaccess.com/warp ...\n", team);
+        wm_frag_cfg_t frag = wm_frag_disabled();
+        wm_error_t terr = wm_zt_fetch_jwt_service_token(team, cid, csec, true, NULL, &frag, jwt, sizeof(jwt));
+        memset(cid, 0, sizeof(cid));
+        memset(csec, 0, sizeof(csec));
+        if (terr.code != WM_OK) {
+            printf("  Error: %s\n", terr.message);
+            menu_pause();
+            goto done;
+        }
+    } else {
+        printf("\n--- Zero Trust: Access JWT Enrollment ---\n");
+        printf("(Token is cleared from memory and never saved or logged.)\n");
+        printf("Paste Access JWT token: ");
+        fflush(stdout);
+        if (!menu_read_line(input_buf, sizeof(input_buf)) || input_buf[0] == '\0') {
+            printf("  Canceled (empty token).\n");
+            goto done;
+        }
+        if (menu_nav_check(input_buf) != 0) goto done;
+        bool ok = wm_zt_extract_token(input_buf, jwt, sizeof(jwt));
+        memset(input_buf, 0, sizeof(input_buf));
+        if (!ok) {
+            printf("  Error: invalid JWT format (expected 3 dot-separated segments).\n");
+            menu_pause();
+            goto done;
+        }
+    }
+
+    wm_identity_t id;
+    wm_identity_init(&id);
+    wm_frag_cfg_t frag = wm_frag_disabled();
+    wm_error_t rerr = wm_api_register_warp_jwt(is_masque, NULL, true, jwt, NULL, &frag, &id);
+    memset(jwt, 0, sizeof(jwt));
+    if (rerr.code != WM_OK) {
+        wm_identity_free(&id);
+        printf("  Registration error: %s\n", rerr.message);
+        menu_pause();
+        goto done;
+    }
+
+    if (is_masque && cfg_path && cfg_path[0]) {
+        wm_error_t cerr = wm_api_ensure_masque_cert(&id, cfg_path, NULL, true, NULL, &frag);
+        if (cerr.code != WM_OK) {
+            printf("  Warning: MASQUE certificate setup failed: %s\n", cerr.message);
+        }
+    }
+
+    printf("\n  Enrolled Zero Trust %s device!\n", is_masque ? "MASQUE" : "WireGuard");
+    printf("    device_id : %s\n", id.device_id ? id.device_id : "");
+    printf("    ipv4/ipv6 : %s / %s\n", id.ipv4, id.ipv6);
+    printf("    endpoint  : %s\n", id.assigned_endpoint ? id.assigned_endpoint : "");
+    wm_error_t serr = wm_config_save(cfg_path, &id);
+    if (serr.code == WM_OK) {
+        printf("    saved     : %s\n", cfg_path);
+    } else {
+        printf("  Warning: failed to save %s: %s\n", cfg_path, serr.message);
+    }
+    wm_identity_free(&id);
+    menu_pause();
+
+done:
+    memset(cid, 0, sizeof(cid));
+    memset(csec, 0, sizeof(csec));
+    memset(input_buf, 0, sizeof(input_buf));
+    memset(jwt, 0, sizeof(jwt));
+}
+
+static void menu_zero_trust(void) {
+    char line[32];
+    for (;;) {
+        char proto[32], zt_cfg[256], cons_cfg[256];
+        menu_env_or("WARPMUX_PROTOCOL", "masque", proto, sizeof(proto));
+        bool is_masque = (strcmp(proto, "masque") == 0);
+        bool zt_on = wm_env_flag("WARPMUX_ZERO_TRUST");
+
+        if (is_masque) {
+            menu_env_or("WARPMUX_MASQUE_CONFIG", "warpmux-masque-zt.toml", zt_cfg, sizeof(zt_cfg));
+            menu_env_or("WARPMUX_MASQUE_CONFIG", "warpmux-masque.toml", cons_cfg, sizeof(cons_cfg));
+        } else {
+            menu_env_or("WARPMUX_CONFIG", "warpmux-zt.toml", zt_cfg, sizeof(zt_cfg));
+            menu_env_or("WARPMUX_CONFIG", "warpmux.toml", cons_cfg, sizeof(cons_cfg));
+        }
+
+        wm_identity_t zt_id;
+        bool has_zt = false;
+        wm_identity_init(&zt_id);
+        (void)wm_config_load(zt_cfg, &zt_id, &has_zt);
+        bool zt_enrolled = (has_zt && zt_id.device_id && strncmp(zt_id.device_id, "t.", 2) == 0);
+
+        printf("\n--- Zero Trust (Cloudflare Teams) ---\n");
+        printf("(0 or 'back' to return)\n");
+        printf("  Zero Trust Mode : %s\n", zt_on ? "ON" : "OFF");
+        printf("  Target protocol : %s\n", is_masque ? "MASQUE" : "WireGuard");
+        printf("  ZT profile      : %s\n", zt_cfg);
+        if (has_zt && zt_id.device_id && zt_id.device_id[0]) {
+            printf("  ZT identity     : %s (%s)\n", zt_id.device_id, zt_enrolled ? "Zero Trust" : "Consumer");
+        } else {
+            printf("  ZT identity     : (not enrolled)\n");
+        }
+        printf("  Consumer file   : %s (preserved)\n", cons_cfg);
+        wm_identity_free(&zt_id);
+
+        printf("\n  [1] Toggle Zero Trust Mode    (%s -> %s)\n", zt_on ? "ON" : "OFF", zt_on ? "OFF" : "ON");
+        printf("  [2] Enroll with Service Token (Recommended: Client ID + Secret)\n");
+        printf("  [3] Enroll with Access JWT    (Direct JWT paste, no browser)\n");
+        printf("  [4] Switch Target Protocol    (MASQUE / WireGuard)\n");
+        printf("  [5] Setup Guide               (Cloudflare One steps)\n");
+        printf("  [0] Back to Main Menu\n");
+        printf("Select [0-5]: ");
+        fflush(stdout);
+
+        if (!menu_read_line(line, sizeof(line))) return;
+        if (menu_nav_check(line) != 0) return;
+
+        switch (atoi(line)) {
+            case 1:
+                if (zt_on) {
+                    wm_env_set("WARPMUX_ZERO_TRUST", "0");
+                    printf("  -> Zero Trust Mode is now OFF (using %s).\n", cons_cfg);
+                } else {
+                    wm_env_set("WARPMUX_ZERO_TRUST", "1");
+                    if (!has_zt) {
+                        printf("  -> Zero Trust Mode is now ON (not enrolled yet; pick [2] or [3]).\n");
+                    } else {
+                        printf("  -> Zero Trust Mode is now ON (using %s).\n", zt_cfg);
+                    }
+                }
+                break;
+            case 2:
+                menu_zt_do_enroll(true, is_masque, zt_cfg);
+                wm_env_set("WARPMUX_ZERO_TRUST", "1");
+                break;
+            case 3:
+                menu_zt_do_enroll(false, is_masque, zt_cfg);
+                wm_env_set("WARPMUX_ZERO_TRUST", "1");
+                break;
+            case 4:
+                if (is_masque) {
+                    wm_env_set("WARPMUX_PROTOCOL", "wg");
+                    printf("  -> Target protocol switched to WireGuard.\n");
+                } else {
+                    wm_env_set("WARPMUX_PROTOCOL", "masque");
+                    printf("  -> Target protocol switched to MASQUE.\n");
+                }
+                break;
+            case 5:
+                printf("\n--- Cloudflare One Service Token Guide ---\n");
+                printf("  1. Access controls -> Service credentials -> Service Tokens\n");
+                printf("  2. Create Service Token, copy Client ID and Client Secret.\n");
+                printf("  3. Team & Resources -> Devices -> Management -> Device enrollment\n");
+                printf("  4. Manage -> Policies -> Add policy:\n");
+                printf("       Action  : Service Auth (required; Allow returns HTTP 403)\n");
+                printf("       Include : Service Token -> select your token -> Save\n");
+                menu_pause();
+                break;
+            default:
+                break;
+        }
+    }
+}
+
 int wm_cli_menu(bool *serve_only,
                 bool *masque_h3_test,
                 bool *masque_h2_test,
@@ -893,7 +1130,8 @@ int wm_cli_menu(bool *serve_only,
                 bool *probe_test,
                 bool *register_test,
                 bool *trace_test,
-                bool *keygen_test) {
+                bool *keygen_test,
+                bool *zero_trust) {
     char tmp[64];
     if (wm_env_get("WARPMUX_PROTOCOL", tmp, sizeof(tmp)) != 0 || tmp[0] == '\0') {
         wm_env_set("WARPMUX_PROTOCOL", "masque");
@@ -916,18 +1154,25 @@ int wm_cli_menu(bool *serve_only,
         printf("  [3] Peer, SNI & TLS Settings\n");
         printf("  [4] Anti-DPI & Tunnel Options\n");
         printf("  [5] Network, Ports & Log Settings\n");
-        printf("  [6] Tools & Diagnostics\n");
-        printf("  [7] Help & Flags Reference\n");
-        printf("  [8] About warpmux\n");
-        printf("  [9] Reset Settings to Defaults\n");
+        printf("  [6] Zero Trust (Teams)\n");
+        printf("  [7] Tools & Diagnostics\n");
+        printf("  [8] Help & Flags Reference\n");
+        printf("  [9] About warpmux\n");
+        printf("  [R] Reset Settings to Defaults\n");
         printf("  [0] Close\n");
         printf("------------------------------------------------\n");
-        printf("Select [0-9]: ");
+        printf("Select [0-9, R]: ");
         fflush(stdout);
 
         if (!menu_read_line(line, sizeof(line))) return 0;
         if (menu_is_cmd(line, "0") || menu_is_cmd(line, "q") || menu_is_cmd(line, "exit")) {
             return 0;
+        }
+        if (menu_is_cmd(line, "r") || menu_is_cmd(line, "reset")) {
+            if (serve_only) *serve_only = false;
+            menu_reset_defaults();
+            printf("  Reset to defaults.\n");
+            continue;
         }
         int choice = atoi(line);
 
@@ -947,24 +1192,22 @@ int wm_cli_menu(bool *serve_only,
                 menu_network_log();
                 break;
             case 6:
+                menu_zero_trust();
+                break;
+            case 7:
                 if (menu_tools(masque_h3_test, masque_h2_test, wg_test,
-                               probe_test, register_test, trace_test, keygen_test)) {
+                               probe_test, register_test, trace_test, keygen_test, zero_trust)) {
                     return 1;
                 }
                 break;
-            case 7:
+            case 8:
                 menu_help();
                 break;
-            case 8:
+            case 9:
                 menu_about_box();
                 break;
-            case 9:
-                if (serve_only) *serve_only = false;
-                menu_reset_defaults();
-                printf("  Reset to defaults.\n");
-                break;
             default:
-                printf("  Invalid '%s'. Choose 0-9.\n", line);
+                printf("  Invalid '%s'. Choose 0-9 or R.\n", line);
                 break;
         }
     }

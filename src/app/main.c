@@ -1368,6 +1368,221 @@ static int run_trace_test(const wm_upstream_t *up, const wm_frag_cfg_t *frag) {
     return EXIT_SUCCESS;
 }
 
+static void zt_trim_line(char *s) {
+    if (s == NULL) return;
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == '\r' || s[n - 1] == '\n' || s[n - 1] == ' ' || s[n - 1] == '\t')) {
+        s[--n] = '\0';
+    }
+}
+
+static void zt_normalize_team(const char *raw, char *out, size_t cap) {
+    out[0] = '\0';
+    if (raw == NULL || cap < 2) return;
+    while (*raw == ' ' || *raw == '\t') raw++;
+    if (strncmp(raw, "https://", 8) == 0) raw += 8;
+    else if (strncmp(raw, "http://", 7) == 0) raw += 7;
+    size_t n = 0;
+    while (raw[n] != '\0' && raw[n] != '/' && raw[n] != '?' && raw[n] != ' ' && n + 1 < cap) {
+        out[n] = raw[n];
+        n++;
+    }
+    out[n] = '\0';
+    const char *suf = ".cloudflareaccess.com";
+    size_t slen = strlen(suf);
+    if (n > slen && strcmp(out + n - slen, suf) == 0) {
+        out[n - slen] = '\0';
+    }
+}
+
+static int run_zero_trust(const char *cfg_path, bool is_masque,
+                          const char *zt_team_arg,
+                          const char *zt_cid_arg,
+                          const char *zt_csec_arg,
+                          const char *zt_token_arg,
+                          const wm_upstream_t *up, const wm_frag_cfg_t *frag) {
+    char env_tok[4096], env_team[128], env_cid[256], env_csec[512];
+    char team_buf[128], cid_buf[256], csec_buf[512];
+    char input_buf[4096], jwt[4096];
+    memset(env_tok, 0, sizeof(env_tok));
+    memset(env_team, 0, sizeof(env_team));
+    memset(env_cid, 0, sizeof(env_cid));
+    memset(env_csec, 0, sizeof(env_csec));
+    memset(team_buf, 0, sizeof(team_buf));
+    memset(cid_buf, 0, sizeof(cid_buf));
+    memset(csec_buf, 0, sizeof(csec_buf));
+    memset(input_buf, 0, sizeof(input_buf));
+    memset(jwt, 0, sizeof(jwt));
+
+    const wm_upstream_t *u = (up && up->kind != WM_UPSTREAM_NONE) ? up : NULL;
+
+    const char *raw_tok = zt_token_arg;
+    if ((raw_tok == NULL || raw_tok[0] == '\0') &&
+        wm_env_get("WARPMUX_ZT_TOKEN", env_tok, sizeof(env_tok)) == 0 && env_tok[0] != '\0') {
+        raw_tok = env_tok;
+    }
+
+    const char *raw_team = zt_team_arg;
+    if ((raw_team == NULL || raw_team[0] == '\0') &&
+        wm_env_get("WARPMUX_ZT_TEAM", env_team, sizeof(env_team)) == 0 && env_team[0] != '\0') {
+        raw_team = env_team;
+    }
+    const char *raw_cid = zt_cid_arg;
+    if ((raw_cid == NULL || raw_cid[0] == '\0') &&
+        wm_env_get("WARPMUX_ZT_CLIENT_ID", env_cid, sizeof(env_cid)) == 0 && env_cid[0] != '\0') {
+        raw_cid = env_cid;
+    }
+    const char *raw_csec = zt_csec_arg;
+    if ((raw_csec == NULL || raw_csec[0] == '\0') &&
+        wm_env_get("WARPMUX_ZT_CLIENT_SECRET", env_csec, sizeof(env_csec)) == 0 && env_csec[0] != '\0') {
+        raw_csec = env_csec;
+    }
+
+    bool have_jwt = false;
+    if (raw_tok != NULL && raw_tok[0] != '\0') {
+        have_jwt = wm_zt_extract_token(raw_tok, jwt, sizeof(jwt));
+        if (!have_jwt) {
+            printf("Zero Trust error: invalid token or callback URL format.\n");
+            goto zt_fail;
+        }
+    } else if (raw_team != NULL && raw_team[0] != '\0' &&
+               raw_cid != NULL && raw_cid[0] != '\0' &&
+               raw_csec != NULL && raw_csec[0] != '\0') {
+        zt_normalize_team(raw_team, team_buf, sizeof(team_buf));
+        printf("Exchanging Service Token with https://%s.cloudflareaccess.com/warp ...\n", team_buf);
+        wm_error_t terr = wm_zt_fetch_jwt_service_token(team_buf, raw_cid, raw_csec, true, u, frag, jwt, sizeof(jwt));
+        if (terr.code != WM_OK) {
+            printf("Zero Trust Service Token error: %s\n", terr.message);
+            goto zt_fail;
+        }
+        have_jwt = true;
+    } else {
+        char team_raw[256] = {0};
+        char mode_line[32] = {0};
+        printf("\n--- Cloudflare Zero Trust Enrollment ---\n");
+        if (raw_team != NULL && raw_team[0] != '\0') {
+            zt_normalize_team(raw_team, team_buf, sizeof(team_buf));
+            printf("Team: %s.cloudflareaccess.com\n", team_buf);
+        } else {
+            printf("Team name from <team>.cloudflareaccess.com : ");
+            fflush(stdout);
+            if (fgets(team_raw, sizeof(team_raw), stdin) == NULL) {
+                printf("Zero Trust canceled (no team name provided).\n");
+                goto zt_fail;
+            }
+            zt_trim_line(team_raw);
+            zt_normalize_team(team_raw, team_buf, sizeof(team_buf));
+            if (team_buf[0] == '\0') {
+                printf("Zero Trust error: team name cannot be empty.\n");
+                goto zt_fail;
+            }
+        }
+
+        printf("\n  [1] Service Token (recommended: Client ID + Client Secret)\n");
+        printf("  [2] Access JWT    (direct token paste, no browser)\n");
+        printf("Select method [1-2] (default 1): ");
+        fflush(stdout);
+        if (fgets(mode_line, sizeof(mode_line), stdin) == NULL) {
+            printf("Zero Trust canceled.\n");
+            goto zt_fail;
+        }
+        zt_trim_line(mode_line);
+        if (mode_line[0] == '2') {
+            printf("\n(Token is cleared from memory and never saved or logged.)\n");
+            printf("Paste Access JWT token: ");
+            fflush(stdout);
+            if (fgets(input_buf, sizeof(input_buf), stdin) == NULL) {
+                printf("Zero Trust canceled (no token provided).\n");
+                goto zt_fail;
+            }
+            zt_trim_line(input_buf);
+            have_jwt = wm_zt_extract_token(input_buf, jwt, sizeof(jwt));
+            if (!have_jwt) {
+                printf("Zero Trust error: invalid token or callback URL format.\n");
+                goto zt_fail;
+            }
+        } else {
+            printf("\n(Credentials are used only for enrollment and never saved or logged.)\n");
+            printf("CF-Access-Client-Id     : ");
+            fflush(stdout);
+            if (fgets(cid_buf, sizeof(cid_buf), stdin) == NULL) {
+                printf("Zero Trust canceled.\n");
+                goto zt_fail;
+            }
+            zt_trim_line(cid_buf);
+            printf("CF-Access-Client-Secret : ");
+            fflush(stdout);
+            if (fgets(csec_buf, sizeof(csec_buf), stdin) == NULL) {
+                printf("Zero Trust canceled.\n");
+                goto zt_fail;
+            }
+            zt_trim_line(csec_buf);
+            if (cid_buf[0] == '\0' || csec_buf[0] == '\0') {
+                printf("Zero Trust error: Client ID and Client Secret are required.\n");
+                goto zt_fail;
+            }
+            printf("Exchanging Service Token with https://%s.cloudflareaccess.com/warp ...\n", team_buf);
+            wm_error_t terr = wm_zt_fetch_jwt_service_token(team_buf, cid_buf, csec_buf, true, u, frag, jwt, sizeof(jwt));
+            memset(cid_buf, 0, sizeof(cid_buf));
+            memset(csec_buf, 0, sizeof(csec_buf));
+            if (terr.code != WM_OK) {
+                printf("Zero Trust Service Token error: %s\n", terr.message);
+                goto zt_fail;
+            }
+            have_jwt = true;
+        }
+    }
+
+    memset(input_buf, 0, sizeof(input_buf));
+    memset(env_tok, 0, sizeof(env_tok));
+    memset(env_cid, 0, sizeof(env_cid));
+    memset(env_csec, 0, sizeof(env_csec));
+
+    if (!have_jwt) goto zt_fail;
+
+    wm_identity_t id;
+    wm_identity_init(&id);
+    wm_error_t err = wm_api_register_warp_jwt(is_masque, NULL, true, jwt, u, frag, &id);
+    memset(jwt, 0, sizeof(jwt));
+    if (err.code != WM_OK) {
+        wm_identity_free(&id);
+        printf("Zero Trust registration error: %s\n", err.message);
+        return EXIT_FAILURE;
+    }
+
+    if (is_masque && cfg_path && cfg_path[0]) {
+        wm_error_t cerr = wm_api_ensure_masque_cert(&id, cfg_path, NULL, true, u, frag);
+        if (cerr.code != WM_OK) {
+            printf("Warning: MASQUE certificate setup failed: %s\n", cerr.message);
+        }
+    }
+
+    printf("Enrolled Zero Trust %s device!\n", is_masque ? "MASQUE" : "WireGuard");
+    printf("  device_id : %s\n", id.device_id ? id.device_id : "");
+    printf("  ipv4/ipv6 : %s / %s\n", id.ipv4, id.ipv6);
+    printf("  endpoint  : %s\n", id.assigned_endpoint ? id.assigned_endpoint : "");
+    if (cfg_path && cfg_path[0]) {
+        wm_error_t serr = wm_config_save(cfg_path, &id);
+        if (serr.code == WM_OK) {
+            printf("  saved     : %s\n", cfg_path);
+        } else {
+            printf("Warning: failed to save %s: %s\n", cfg_path, serr.message);
+        }
+    }
+    wm_identity_free(&id);
+    return EXIT_SUCCESS;
+
+zt_fail:
+    memset(env_tok, 0, sizeof(env_tok));
+    memset(env_cid, 0, sizeof(env_cid));
+    memset(env_csec, 0, sizeof(env_csec));
+    memset(cid_buf, 0, sizeof(cid_buf));
+    memset(csec_buf, 0, sizeof(csec_buf));
+    memset(input_buf, 0, sizeof(input_buf));
+    memset(jwt, 0, sizeof(jwt));
+    return EXIT_FAILURE;
+}
+
 static int run_register_test(const char *cfg_path, const wm_upstream_t *up, const wm_frag_cfg_t *frag) {
     wm_identity_t id;
     const wm_upstream_t *u = (up && up->kind != WM_UPSTREAM_NONE) ? up : NULL;
@@ -1501,11 +1716,16 @@ int main(int argc, char **argv) {
     bool keygen_test    = false;
     bool trace_test     = false;
     bool register_test  = false;
+    bool zero_trust     = false;
     bool probe_test     = false;
     bool masque_h2_test = false;
     bool masque_h3_test = false;
     bool wg_test        = false;
     const char *doh_domain = NULL;
+    const char *zt_token   = NULL;
+    const char *zt_team    = NULL;
+    const char *zt_cid     = NULL;
+    const char *zt_csec    = NULL;
 
     int filtered_argc = 0;
     const char **filtered_argv = calloc((size_t)(argc > 0 ? argc : 1), sizeof(char *));
@@ -1522,6 +1742,20 @@ int main(int argc, char **argv) {
             trace_test = true;
         } else if (strcmp(argv[i], "--register-test") == 0) {
             register_test = true;
+        } else if (strcmp(argv[i], "--zero-trust") == 0 || strcmp(argv[i], "--zt") == 0) {
+            zero_trust = true;
+        } else if (strcmp(argv[i], "--zt-token") == 0 && i + 1 < argc) {
+            zt_token = argv[++i];
+            zero_trust = true;
+        } else if (strcmp(argv[i], "--zt-team") == 0 && i + 1 < argc) {
+            zt_team = argv[++i];
+            zero_trust = true;
+        } else if (strcmp(argv[i], "--zt-client-id") == 0 && i + 1 < argc) {
+            zt_cid = argv[++i];
+            zero_trust = true;
+        } else if (strcmp(argv[i], "--zt-client-secret") == 0 && i + 1 < argc) {
+            zt_csec = argv[++i];
+            zero_trust = true;
         } else if (strcmp(argv[i], "--probe-test") == 0) {
             probe_test = true;
         } else if (strcmp(argv[i], "--masque-h2-test") == 0) {
@@ -1553,7 +1787,7 @@ int main(int argc, char **argv) {
     }
     if (show_menu) {
         if (!wm_cli_menu(&serve_only, &masque_h3_test, &masque_h2_test, &wg_test,
-                         &probe_test, &register_test, &trace_test, &keygen_test)) {
+                         &probe_test, &register_test, &trace_test, &keygen_test, &zero_trust)) {
             wm_env_clear();
             return EXIT_SUCCESS;
         }
@@ -1598,15 +1832,16 @@ int main(int argc, char **argv) {
     }
     bool is_masque = masque_h2_test || masque_h3_test || (strcmp(proto, "masque") == 0);
 
+    bool zt_mode = zero_trust || wm_env_flag("WARPMUX_ZERO_TRUST");
     char cfg_path[512];
     if (is_masque && wm_env_get("WARPMUX_MASQUE_CONFIG", cfg_path, sizeof(cfg_path)) == 0 && cfg_path[0] != '\0') {
         /* use explicit --masque-config */
     } else if (wm_env_get("WARPMUX_CONFIG", cfg_path, sizeof(cfg_path)) == 0 && cfg_path[0] != '\0') {
         /* use explicit --config */
     } else if (is_masque) {
-        snprintf(cfg_path, sizeof(cfg_path), "warpmux-masque.toml");
+        snprintf(cfg_path, sizeof(cfg_path), "%s", zt_mode ? "warpmux-masque-zt.toml" : "warpmux-masque.toml");
     } else {
-        snprintf(cfg_path, sizeof(cfg_path), "warpmux.toml");
+        snprintf(cfg_path, sizeof(cfg_path), "%s", zt_mode ? "warpmux-zt.toml" : "warpmux.toml");
     }
 
     wm_identity_t id;
@@ -1618,7 +1853,7 @@ int main(int argc, char **argv) {
     }
 
     int status = EXIT_SUCCESS;
-    if (is_masque) {
+    if (is_masque && !zero_trust) {
         const wm_upstream_t *u = (upstream.kind != WM_UPSTREAM_NONE) ? &upstream : NULL;
         if (!has_id || !id.key_pem || !id.key_pem[0]) {
             WM_LOGI("app", "no MASQUE identity found in %s; registering new WARP MASQUE device...", cfg_path);
@@ -1647,6 +1882,8 @@ int main(int argc, char **argv) {
         status = run_doh_test(doh_domain, &upstream, &frag_cfg);
     } else if (trace_test) {
         status = run_trace_test(&upstream, &frag_cfg);
+    } else if (zero_trust) {
+        status = run_zero_trust(cfg_path, is_masque, zt_team, zt_cid, zt_csec, zt_token, &upstream, &frag_cfg);
     } else if (register_test) {
         status = run_register_test(cfg_path, &upstream, &frag_cfg);
     } else if (probe_test) {

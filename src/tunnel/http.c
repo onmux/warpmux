@@ -132,32 +132,41 @@ wm_error_t wm_http_request(const wm_http_req_t *req, wm_http_resp_t *resp_out) {
     wm_tls_conn_t *tls = wm_tls_wrap(sock, &tcfg, true, &err);
     if (tls == NULL) return err;
 
-    char hdr_buf[2048];
+    const char *extra_hdrs = req->extra_headers ? req->extra_headers : "";
+    size_t hdr_cap = 512 + strlen(method) + strlen(req->path) + strlen(req->host_header) + strlen(extra_hdrs);
+    char *hdr_buf = malloc(hdr_cap);
+    if (hdr_buf == NULL) {
+        wm_tls_close(tls);
+        return wm_errf(WM_ERR_API, "out of memory building HTTP headers");
+    }
     int hlen;
     if (req->body != NULL && req->body_len > 0) {
-        hlen = snprintf(hdr_buf, sizeof(hdr_buf),
+        hlen = snprintf(hdr_buf, hdr_cap,
             "%s %s HTTP/1.1\r\n"
             "Host: %s\r\n"
             "Connection: close\r\n"
             "Content-Length: %zu\r\n"
             "%s\r\n",
-            method, req->path, req->host_header, req->body_len,
-            req->extra_headers ? req->extra_headers : "");
+            method, req->path, req->host_header, req->body_len, extra_hdrs);
     } else {
-        hlen = snprintf(hdr_buf, sizeof(hdr_buf),
+        hlen = snprintf(hdr_buf, hdr_cap,
             "%s %s HTTP/1.1\r\n"
             "Host: %s\r\n"
             "Connection: close\r\n"
             "%s\r\n",
-            method, req->path, req->host_header,
-            req->extra_headers ? req->extra_headers : "");
+            method, req->path, req->host_header, extra_hdrs);
     }
-    if (hlen <= 0 || (size_t)hlen >= sizeof(hdr_buf)) {
+    if (hlen <= 0 || (size_t)hlen >= hdr_cap) {
+        memset(hdr_buf, 0, hdr_cap);
+        free(hdr_buf);
         wm_tls_close(tls);
         return wm_errf(WM_ERR_API, "HTTP request header exceeds buffer");
     }
 
-    if (wm_tls_write(tls, hdr_buf, (size_t)hlen) <= 0) {
+    int wrc = wm_tls_write(tls, hdr_buf, (size_t)hlen);
+    memset(hdr_buf, 0, hdr_cap);
+    free(hdr_buf);
+    if (wrc <= 0) {
         wm_tls_close(tls);
         return wm_errf(WM_ERR_API, "failed writing HTTP headers");
     }
@@ -221,6 +230,26 @@ wm_error_t wm_http_request(const wm_http_req_t *req, wm_http_resp_t *resp_out) {
     }
     resp_out->status = atoi(sp + 1);
 
+    /* Capture Location header if present (for non-redirect responses like Zero Trust /warp) */
+    const char *hp = headers;
+    while (hp != NULL && *hp != '\0') {
+        const char *eol = strstr(hp, "\r\n");
+        size_t line_len = eol ? (size_t)(eol - hp) : strlen(hp);
+        if (line_len >= 9 && ci_starts_with(hp, "location:")) {
+            const char *val = hp + 9;
+            size_t vlen = line_len - 9;
+            while (vlen > 0 && (*val == ' ' || *val == '\t')) { val++; vlen--; }
+            while (vlen > 0 && (val[vlen - 1] == ' ' || val[vlen - 1] == '\t')) vlen--;
+            resp_out->location = malloc(vlen + 1);
+            if (resp_out->location != NULL) {
+                memcpy(resp_out->location, val, vlen);
+                resp_out->location[vlen] = '\0';
+            }
+            break;
+        }
+        hp = eol ? eol + 2 : NULL;
+    }
+
     const uint8_t *body_ptr = sep + 4;
     size_t body_avail = total - (size_t)(body_ptr - raw);
 
@@ -248,6 +277,8 @@ wm_error_t wm_http_request(const wm_http_req_t *req, wm_http_resp_t *resp_out) {
 
 void wm_http_resp_free(wm_http_resp_t *resp) {
     if (resp == NULL) return;
+    free(resp->location);
+    resp->location = NULL;
     free(resp->body);
     resp->body = NULL;
     resp->body_len = 0;
@@ -353,9 +384,172 @@ wm_error_t wm_api_parse_reg_json(const char *json, bool masque,
     return wm_err_ok();
 }
 
-wm_error_t wm_api_register_warp(bool masque, const char *connect_ip, bool insecure,
-                                const wm_upstream_t *up, const wm_frag_cfg_t *frag,
-                                wm_identity_t *out_id) {
+bool wm_zt_extract_token(const char *input, char *out, size_t cap) {
+    if (input == NULL || out == NULL || cap < 16) return false;
+    out[0] = '\0';
+
+    for (const char *p = input; *p != '\0'; p++) {
+        if (*p == '\r' || *p == '\n') return false;
+    }
+
+    while (*input != '\0' && isspace((unsigned char)*input)) input++;
+    const char *start = input;
+    const char *tok_q = strstr(input, "token=");
+    if (tok_q != NULL) {
+        start = tok_q + 6;
+    }
+
+    size_t len = 0;
+    while (start[len] != '\0' && start[len] != '&' && start[len] != '#' &&
+           !isspace((unsigned char)start[len])) {
+        if ((unsigned char)start[len] < 0x21 || (unsigned char)start[len] > 0x7e) {
+            return false;
+        }
+        len++;
+    }
+    if (len == 0 || len >= cap) return false;
+
+    /* Minimal JWT structure check: exactly 3 non-empty dot-separated segments */
+    int dots = 0;
+    size_t seg_len = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (start[i] == '.') {
+            if (seg_len == 0) return false;
+            dots++;
+            seg_len = 0;
+        } else {
+            seg_len++;
+        }
+    }
+    if (dots != 2 || seg_len == 0) return false;
+
+    memcpy(out, start, len);
+    out[len] = '\0';
+    return true;
+}
+
+
+static bool zt_has_ctl(const char *s) {
+    if (s == NULL) return false;
+    for (const char *p = s; *p != '\0'; p++) {
+        if ((unsigned char)*p < 0x20 || *p == 0x7f) return true;
+    }
+    return false;
+}
+
+static bool zt_find_callback_token(const char *text, const char *expected_host,
+                                   char *out, size_t cap) {
+    if (text == NULL || out == NULL || cap < 16) return false;
+    const char *p = text;
+    while ((p = strstr(p, "com.cloudflare.warp://")) != NULL) {
+        if (expected_host != NULL && expected_host[0] != '\0') {
+            const char *host_start = p + strlen("com.cloudflare.warp://");
+            size_t hlen = strlen(expected_host);
+            if (strncmp(host_start, expected_host, hlen) != 0 ||
+                (host_start[hlen] != '/' && host_start[hlen] != '?')) {
+                p += 22;
+                continue;
+            }
+        }
+        const char *end = p;
+        while (*end != '\0' && *end != '"' && *end != '\'' && *end != '<' &&
+               *end != '>' && !isspace((unsigned char)*end)) {
+            end++;
+        }
+        size_t ulen = (size_t)(end - p);
+        char *tmp = malloc(ulen + 1);
+        if (tmp == NULL) return false;
+        memcpy(tmp, p, ulen);
+        tmp[ulen] = '\0';
+        bool ok = wm_zt_extract_token(tmp, out, cap);
+        memset(tmp, 0, ulen);
+        free(tmp);
+        if (ok) return true;
+        p = end;
+    }
+    return false;
+}
+
+wm_error_t wm_zt_fetch_jwt_service_token(const char *team,
+                                         const char *client_id,
+                                         const char *client_secret,
+                                         bool insecure,
+                                         const wm_upstream_t *up,
+                                         const wm_frag_cfg_t *frag,
+                                         char *jwt_out, size_t jwt_cap) {
+    if (team == NULL || team[0] == '\0' ||
+        client_id == NULL || client_id[0] == '\0' ||
+        client_secret == NULL || client_secret[0] == '\0' ||
+        jwt_out == NULL || jwt_cap < 16) {
+        return wm_errf(WM_ERR_API, "missing Zero Trust service token parameters");
+    }
+    if (zt_has_ctl(team) || zt_has_ctl(client_id) || zt_has_ctl(client_secret)) {
+        return wm_errf(WM_ERR_API, "invalid control character in Zero Trust credentials");
+    }
+    jwt_out[0] = '\0';
+
+    char host[256];
+    snprintf(host, sizeof(host), "%s.cloudflareaccess.com", team);
+
+    size_t extra_cap = strlen(client_id) + strlen(client_secret) + 160;
+    char *extra = malloc(extra_cap);
+    if (extra == NULL) return wm_errf(WM_ERR_API, "out of memory");
+    snprintf(extra, extra_cap,
+        "User-Agent: warpmux/" WARPMUX_VERSION "\r\n"
+        "CF-Access-Client-Id: %s\r\n"
+        "CF-Access-Client-Secret: %s\r\n"
+        "Accept: text/html,application/json\r\n",
+        client_id, client_secret);
+
+    wm_http_req_t req = {
+        .method        = "GET",
+        .connect_host  = host,
+        .port          = 443,
+        .host_header   = host,
+        .sni           = host,
+        .path          = "/warp",
+        .extra_headers = extra,
+        .body          = NULL,
+        .body_len      = 0,
+        .insecure      = insecure,
+        .timeout_ms    = 15000,
+        .upstream      = up,
+        .frag          = frag ? *frag : wm_frag_disabled()
+    };
+
+    wm_http_resp_t resp;
+    wm_error_t err = wm_http_request(&req, &resp);
+    memset(extra, 0, extra_cap);
+    free(extra);
+    if (err.code != WM_OK) return err;
+
+    bool found = false;
+    if (resp.location != NULL && resp.location[0] != '\0') {
+        found = zt_find_callback_token(resp.location, host, jwt_out, jwt_cap);
+    }
+    if (!found && resp.body != NULL && resp.body_len > 0) {
+        found = zt_find_callback_token((const char *)resp.body, host, jwt_out, jwt_cap);
+    }
+
+    int status = resp.status;
+    if (resp.location != NULL) memset(resp.location, 0, strlen(resp.location));
+    if (resp.body != NULL && resp.body_len > 0) memset(resp.body, 0, resp.body_len);
+    wm_http_resp_free(&resp);
+
+    if (!found) {
+        memset(jwt_out, 0, jwt_cap);
+        if (status == 401 || status == 403) {
+            return wm_errf(WM_ERR_API, "Zero Trust Service Token rejected (HTTP %d). Check Device enrollment policy uses Service Auth.", status);
+        }
+        return wm_errf(WM_ERR_API, "Zero Trust /warp did not return a callback JWT (HTTP %d)", status);
+    }
+    return wm_err_ok();
+}
+
+wm_error_t wm_api_register_warp_jwt(bool masque, const char *connect_ip, bool insecure,
+                                    const char *cf_access_jwt,
+                                    const wm_upstream_t *up, const wm_frag_cfg_t *frag,
+                                    wm_identity_t *out_id) {
     if (out_id == NULL) return wm_errf(WM_ERR_API, "out_id is NULL");
 
     char pub_b64[256] = {0};
@@ -393,14 +587,42 @@ wm_error_t wm_api_register_warp(bool masque, const char *connect_ip, bool insecu
     cJSON_Delete(body);
     if (json_body == NULL) return wm_errf(WM_ERR_API, "failed serializing registration JSON");
 
-    char path[128], extra[512];
+    size_t jwt_len = 0;
+    if (cf_access_jwt != NULL && cf_access_jwt[0] != '\0') {
+        jwt_len = strlen(cf_access_jwt);
+        for (size_t i = 0; i < jwt_len; i++) {
+            if (cf_access_jwt[i] == '\r' || cf_access_jwt[i] == '\n') {
+                free(json_body);
+                return wm_errf(WM_ERR_API, "invalid control character in Zero Trust token");
+            }
+        }
+    }
+
+    char path[128];
     snprintf(path, sizeof(path), "/%s/reg", WM_API_VERSION);
-    snprintf(extra, sizeof(extra),
-        "User-Agent: %s\r\n"
-        "CF-Client-Version: %s\r\n"
-        "Content-Type: application/json\r\n"
-        "Accept: application/json\r\n",
-        WM_UA_REGISTER, WM_CF_CLIENT_VERSION);
+
+    size_t extra_cap = 512 + (jwt_len > 0 ? jwt_len + 64 : 0);
+    char *extra = malloc(extra_cap);
+    if (extra == NULL) {
+        free(json_body);
+        return wm_errf(WM_ERR_API, "out of memory building registration headers");
+    }
+    if (jwt_len > 0) {
+        snprintf(extra, extra_cap,
+            "User-Agent: %s\r\n"
+            "CF-Client-Version: %s\r\n"
+            "Content-Type: application/json\r\n"
+            "Accept: application/json\r\n"
+            "Cf-Access-Jwt-Assertion: %s\r\n",
+            WM_UA_REGISTER, WM_CF_CLIENT_VERSION, cf_access_jwt);
+    } else {
+        snprintf(extra, extra_cap,
+            "User-Agent: %s\r\n"
+            "CF-Client-Version: %s\r\n"
+            "Content-Type: application/json\r\n"
+            "Accept: application/json\r\n",
+            WM_UA_REGISTER, WM_CF_CLIENT_VERSION);
+    }
 
     wm_http_req_t req = {
         .method        = "POST",
@@ -420,6 +642,8 @@ wm_error_t wm_api_register_warp(bool masque, const char *connect_ip, bool insecu
 
     wm_http_resp_t resp;
     err = wm_http_request(&req, &resp);
+    memset(extra, 0, extra_cap);
+    free(extra);
     free(json_body);
     if (err.code != WM_OK) return err;
 
@@ -433,6 +657,12 @@ wm_error_t wm_api_register_warp(bool masque, const char *connect_ip, bool insecu
                                 der_priv, der_priv_len, out_id);
     wm_http_resp_free(&resp);
     return err;
+}
+
+wm_error_t wm_api_register_warp(bool masque, const char *connect_ip, bool insecure,
+                                const wm_upstream_t *up, const wm_frag_cfg_t *frag,
+                                wm_identity_t *out_id) {
+    return wm_api_register_warp_jwt(masque, connect_ip, insecure, NULL, up, frag, out_id);
 }
 
 static void parse_trace_field(const char *body, const char *key, char *out, size_t cap) {

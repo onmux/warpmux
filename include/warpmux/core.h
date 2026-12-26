@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define WARPMUX_VERSION "1.0.0"
+#define WARPMUX_VERSION "1.1.0"
 #define WARPMUX_URL "https://github.com/onmux/warpmux"
 
 /* Cloudflare WARP / MASQUE endpoints and protocol constants */

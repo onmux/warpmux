@@ -308,6 +308,23 @@ static void test_http_proxy_loopback(void) {
     printf("[PASS] http connect proxy loopback\n");
 }
 
+static void test_zero_trust_token_extract(void) {
+    char out[256];
+    const char *raw_jwt = "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig123";
+    assert(wm_zt_extract_token(raw_jwt, out, sizeof(out)));
+    assert(strcmp(out, raw_jwt) == 0);
+
+    const char *cb_url = "  com.cloudflare.warp://acme.cloudflareaccess.com/auth?token=hdr.pay.sig&state=1  ";
+    assert(wm_zt_extract_token(cb_url, out, sizeof(out)));
+    assert(strcmp(out, "hdr.pay.sig") == 0);
+
+    assert(!wm_zt_extract_token("", out, sizeof(out)));
+    assert(!wm_zt_extract_token("not-a-jwt", out, sizeof(out)));
+    assert(!wm_zt_extract_token("a..c", out, sizeof(out)));
+    assert(!wm_zt_extract_token("a.b.c\r\nInjected: 1", out, sizeof(out)));
+    printf("[PASS] zero trust token extract\n");
+}
+
 int main(void) {
     assert(wm_net_init().code == WM_OK);
     test_base64_and_config();
@@ -318,6 +335,7 @@ int main(void) {
     test_socks5_loopback();
     test_http_proxy_loopback();
     test_wireguard_crypto_and_handshake();
+    test_zero_trust_token_extract();
     wm_net_cleanup();
     printf("All warpmux unit tests passed!\n");
     return 0;

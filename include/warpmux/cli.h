@@ -24,6 +24,7 @@ int wm_cli_menu(bool *serve_only,
                 bool *probe_test,
                 bool *register_test,
                 bool *trace_test,
-                bool *keygen_test);
+                bool *keygen_test,
+                bool *zero_trust);
 
 #endif /* WARPMUX_CLI_H */
