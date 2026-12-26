@@ -6,7 +6,11 @@ CFLAGS ?= -std=c11 -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections
 ifneq ($(OS),Windows_NT)
 	CFLAGS += -D_POSIX_C_SOURCE=200809L
 endif
+ifeq ($(OS),Windows_NT)
+LDFLAGS ?= -s -Wl,--gc-sections -static-libgcc -static-libstdc++
+else
 LDFLAGS ?= -s -Wl,--gc-sections
+endif
 INCLUDES := -Iinclude -Ithird_party/cjson
 
 CORE_SRCS := \

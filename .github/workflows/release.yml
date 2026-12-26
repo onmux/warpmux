@@ -10,7 +10,7 @@ permissions:
   contents: write
 
 jobs:
-  build:
+  build-native:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -29,6 +29,10 @@ jobs:
             target: macos-arm64
             archive_ext: tar.gz
             build_mode: cmake
+          - os: macos-15-intel
+            target: macos-x86_64
+            archive_ext: tar.gz
+            build_mode: cmake
           - os: windows-latest
             target: windows-x86_64
             archive_ext: zip
@@ -41,9 +45,26 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y build-essential cmake ninja-build git golang-go pkg-config
 
+      - name: Setup Go (macOS)
+        if: runner.os == 'macOS'
+        uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+
       - name: Install macOS dependencies
         if: runner.os == 'macOS'
-        run: brew install cmake git go pkg-config
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+        run: |
+          NEED=()
+          command -v cmake >/dev/null 2>&1 || NEED+=(cmake)
+          command -v git >/dev/null 2>&1 || NEED+=(git)
+          command -v pkg-config >/dev/null 2>&1 || NEED+=(pkg-config)
+          if [ "${#NEED[@]}" -gt 0 ]; then
+            brew install "${NEED[@]}"
+          fi
 
       - name: Setup MSYS2 UCRT64 (Windows)
         if: runner.os == 'Windows'
@@ -56,8 +77,8 @@ jobs:
             mingw-w64-ucrt-x86_64-gcc
             mingw-w64-ucrt-x86_64-make
             mingw-w64-ucrt-x86_64-cmake
-            mingw-w64-ucrt-x86_64-go
             mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-go
             mingw-w64-ucrt-x86_64-pkgconf
 
       - name: Cache third_party dependencies
@@ -69,7 +90,7 @@ jobs:
             third_party/nghttp3
             third_party/ngtcp2
             third_party/lwip
-          key: tp-${{ matrix.target }}-${{ hashFiles('scripts/fetch_deps.sh') }}
+          key: tp-v2-${{ matrix.target }}-${{ hashFiles('scripts/fetch_deps.sh') }}
 
       - name: Fetch and build third_party dependencies (POSIX)
         if: runner.os != 'Windows'
@@ -86,13 +107,19 @@ jobs:
           cmake -B build -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j
           ctest --test-dir build --output-on-failure
+          strip build/warpmux || true
+          ls -lh build/warpmux
 
       - name: Build & test (MinGW - Windows)
         if: matrix.build_mode == 'mingw'
         shell: msys2 {0}
         run: |
-          mingw32-make -j4
-          mingw32-make test
+          mingw32-make -j4 LDFLAGS="-s -Wl,--gc-sections -static-libgcc -static-libstdc++"
+          if [ -f third_party/nghttp2/build/lib/libnghttp2.dll ]; then
+            cp -f third_party/nghttp2/build/lib/libnghttp2.dll .
+          fi
+          mingw32-make test LDFLAGS="-s -Wl,--gc-sections -static-libgcc -static-libstdc++"
+          ls -lh warpmux.exe
 
       - name: Package release archive (POSIX)
         if: runner.os != 'Windows'
@@ -112,6 +139,7 @@ jobs:
           ASSET="warpmux-${{ matrix.target }}.tar.gz"
           tar -czf "dist/${ASSET}" -C "${STAGE}" .
           (cd dist && (sha256sum "${ASSET}" || shasum -a 256 "${ASSET}") > "${ASSET}.sha256")
+          ls -lh "dist/${ASSET}"
 
       - name: Package release archive (Windows)
         if: runner.os == 'Windows'
@@ -120,6 +148,7 @@ jobs:
           $stage = "dist/warpmux-${{ matrix.target }}"
           New-Item -ItemType Directory -Force -Path "$stage/licenses" | Out-Null
           Copy-Item warpmux.exe, LICENSE, NOTICE, THIRD_PARTY.md "$stage/"
+          if (Test-Path "libnghttp2.dll") { Copy-Item "libnghttp2.dll" "$stage/" }
           foreach ($lib in @("boringssl","nghttp2","nghttp3","ngtcp2","lwip")) {
             foreach ($name in @("LICENSE","COPYING")) {
               $src = "third_party/$lib/$name"
@@ -132,6 +161,7 @@ jobs:
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/$asset" -Force
           $hash = (Get-FileHash "dist/$asset" -Algorithm SHA256).Hash.ToLower()
           "$hash  $asset" | Out-File -Encoding ascii "dist/$asset.sha256"
+          Get-Item "dist/$asset" | Select-Object Name, Length
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
@@ -141,10 +171,197 @@ jobs:
             dist/warpmux-${{ matrix.target }}.${{ matrix.archive_ext }}
             dist/warpmux-${{ matrix.target }}.${{ matrix.archive_ext }}.sha256
 
+  build-android:
+    name: Build (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: android-arm64
+            abi: arm64-v8a
+          - target: android-armv7
+            abi: armeabi-v7a
+          - target: android-x86_64
+            abi: x86_64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host tools
+        run: sudo apt-get update && sudo apt-get install -y build-essential cmake ninja-build git golang-go pkg-config
+
+      - name: Cache third_party dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            third_party/boringssl
+            third_party/nghttp2
+            third_party/nghttp3
+            third_party/ngtcp2
+            third_party/lwip
+          key: tp-v2-${{ matrix.target }}-${{ hashFiles('scripts/fetch_deps.sh') }}
+
+      - name: Fetch and build third_party dependencies (Android NDK)
+        env:
+          NDK_API: "24"
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "${NDK}" ]; then
+            echo "Android NDK not found" >&2
+            exit 1
+          fi
+          export CMAKE_EXTRA_ARGS="-DCMAKE_TOOLCHAIN_FILE=${NDK}/build/cmake/android.toolchain.cmake -DANDROID_ABI=${{ matrix.abi }} -DANDROID_PLATFORM=android-${NDK_API} -DANDROID_STL=c++_static"
+          bash scripts/fetch_deps.sh
+
+      - name: Build warpmux (Android NDK)
+        env:
+          NDK_API: "24"
+        run: |
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          cmake -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="${NDK}/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI="${{ matrix.abi }}" \
+            -DANDROID_PLATFORM="android-${NDK_API}" \
+            -DANDROID_STL=c++_static
+          cmake --build build --target warpmux -j
+          "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" build/warpmux
+          "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d build/warpmux | grep NEEDED || true
+          if "${NDK}/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf" -d build/warpmux | grep -q 'libc++_shared.so'; then
+            echo "ERROR: build/warpmux unexpectedly depends on libc++_shared.so" >&2
+            exit 1
+          fi
+          ls -lh build/warpmux
+
+      - name: Package release archive
+        run: |
+          set -euo pipefail
+          STAGE="dist/warpmux-${{ matrix.target }}"
+          mkdir -p "${STAGE}/licenses" dist
+          cp build/warpmux LICENSE NOTICE THIRD_PARTY.md "${STAGE}/"
+          chmod +x "${STAGE}/warpmux"
+          for lib in boringssl nghttp2 nghttp3 ngtcp2 lwip; do
+            for f in "third_party/${lib}/LICENSE" "third_party/${lib}/COPYING"; do
+              if [[ -f "${f}" ]]; then
+                cp "${f}" "${STAGE}/licenses/${lib}-$(basename "${f}")"
+              fi
+            done
+          done
+          ASSET="warpmux-${{ matrix.target }}.tar.gz"
+          tar -czf "dist/${ASSET}" -C "${STAGE}" .
+          (cd dist && sha256sum "${ASSET}" > "${ASSET}.sha256")
+          ls -lh "dist/${ASSET}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: warpmux-${{ matrix.target }}
+          path: |
+            dist/warpmux-${{ matrix.target }}.tar.gz
+            dist/warpmux-${{ matrix.target }}.tar.gz.sha256
+
+  build-musl:
+    name: Build (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64-musl
+            triplet: x86_64-unknown-linux-musl
+            cc_url: https://github.com/cross-tools/musl-cross/releases/download/20261001/x86_64-unknown-linux-musl.tar.xz
+            cmake_processor: x86_64
+          - target: linux-arm64-musl
+            triplet: aarch64-unknown-linux-musl
+            cc_url: https://github.com/cross-tools/musl-cross/releases/download/20261001/aarch64-unknown-linux-musl.tar.xz
+            cmake_processor: aarch64
+          - target: linux-armv7-musl
+            triplet: armv7-unknown-linux-musleabihf
+            cc_url: https://github.com/cross-tools/musl-cross/releases/download/20261001/armv7-unknown-linux-musleabihf.tar.xz
+            cmake_processor: arm
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host tools and musl cross toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get update && sudo apt-get install -y build-essential cmake ninja-build git golang-go pkg-config curl xz-utils
+          curl -fSL --retry 3 --connect-timeout 20 "${{ matrix.cc_url }}" -o /tmp/musl-cross.tar.xz
+          sudo mkdir -p /opt/musl-cross
+          sudo tar -xJf /tmp/musl-cross.tar.xz -C /opt/musl-cross
+          rm -f /tmp/musl-cross.tar.xz
+          T="${{ matrix.triplet }}"
+          CC_BIN="$(find /opt/musl-cross -maxdepth 4 -type f -name "${T}-gcc" | head -n 1)"
+          if [ -z "${CC_BIN}" ]; then
+            echo "Could not find ${T}-gcc under /opt/musl-cross" >&2
+            exit 1
+          fi
+          TOOLCHAIN_ROOT="$(dirname "$(dirname "${CC_BIN}")")"
+          echo "${TOOLCHAIN_ROOT}/bin" >> "${GITHUB_PATH}"
+          echo "MUSL_SYSROOT=${TOOLCHAIN_ROOT}/${T}" >> "${GITHUB_ENV}"
+
+      - name: Cache third_party dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            third_party/boringssl
+            third_party/nghttp2
+            third_party/nghttp3
+            third_party/ngtcp2
+            third_party/lwip
+          key: tp-v2-${{ matrix.target }}-${{ hashFiles('scripts/fetch_deps.sh') }}
+
+      - name: Fetch and build third_party dependencies (musl static)
+        run: |
+          T="${{ matrix.triplet }}"
+          export CMAKE_EXTRA_ARGS="-DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=${{ matrix.cmake_processor }} -DCMAKE_C_COMPILER=${T}-gcc -DCMAKE_CXX_COMPILER=${T}-g++ -DCMAKE_FIND_ROOT_PATH=${MUSL_SYSROOT}"
+          bash scripts/fetch_deps.sh
+
+      - name: Build warpmux (musl static)
+        run: |
+          T="${{ matrix.triplet }}"
+          cmake -B build -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR="${{ matrix.cmake_processor }}" \
+            -DCMAKE_C_COMPILER="${T}-gcc" \
+            -DCMAKE_CXX_COMPILER="${T}-g++" \
+            -DCMAKE_EXE_LINKER_FLAGS="-static"
+          cmake --build build --target warpmux -j
+          "${T}-strip" build/warpmux
+          ls -lh build/warpmux
+
+      - name: Package release archive
+        run: |
+          set -euo pipefail
+          STAGE="dist/warpmux-${{ matrix.target }}"
+          mkdir -p "${STAGE}/licenses" dist
+          cp build/warpmux LICENSE NOTICE THIRD_PARTY.md "${STAGE}/"
+          chmod +x "${STAGE}/warpmux"
+          for lib in boringssl nghttp2 nghttp3 ngtcp2 lwip; do
+            for f in "third_party/${lib}/LICENSE" "third_party/${lib}/COPYING"; do
+              if [[ -f "${f}" ]]; then
+                cp "${f}" "${STAGE}/licenses/${lib}-$(basename "${f}")"
+              fi
+            done
+          done
+          ASSET="warpmux-${{ matrix.target }}.tar.gz"
+          tar -czf "dist/${ASSET}" -C "${STAGE}" .
+          (cd dist && sha256sum "${ASSET}" > "${ASSET}.sha256")
+          ls -lh "dist/${ASSET}"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: warpmux-${{ matrix.target }}
+          path: |
+            dist/warpmux-${{ matrix.target }}.tar.gz
+            dist/warpmux-${{ matrix.target }}.tar.gz.sha256
+
   publish:
     name: Publish GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-native, build-android, build-musl]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && (needs.build-native.result == 'success' || needs.build-android.result == 'success' || needs.build-musl.result == 'success')
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts

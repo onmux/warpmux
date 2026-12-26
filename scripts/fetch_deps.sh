@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TP_DIR="${ROOT_DIR}/third_party"
+TP_DIR="${TP_DIR:-${ROOT_DIR}/third_party}"
 mkdir -p "${TP_DIR}"
 
 BSSL_TAG="${BSSL_TAG:-0.20261208.0}"
@@ -19,6 +19,11 @@ case "$(uname -s)" in
     CMAKE_GEN_ARGS=(-G "MinGW Makefiles")
     ;;
 esac
+
+CMAKE_EXTRA=()
+if [[ -n "${CMAKE_EXTRA_ARGS:-}" ]]; then
+  read -r -a CMAKE_EXTRA <<< "${CMAKE_EXTRA_ARGS}"
+fi
 
 clone_repo() {
   local url="$1"
@@ -45,7 +50,9 @@ clone_repo() {
 if [[ ! -f "${TP_DIR}/boringssl/build/libssl.a" || ! -f "${TP_DIR}/boringssl/build/libcrypto.a" ]]; then
   echo "[deps] Building BoringSSL (${BSSL_TAG})..."
   clone_repo "https://github.com/google/boringssl.git" "${TP_DIR}/boringssl" "${BSSL_TAG}" 0
-  cmake -S "${TP_DIR}/boringssl" -B "${TP_DIR}/boringssl/build" ${CMAKE_GEN_ARGS[@]+"${CMAKE_GEN_ARGS[@]}"} \
+  cmake -S "${TP_DIR}/boringssl" -B "${TP_DIR}/boringssl/build" \
+    ${CMAKE_GEN_ARGS[@]+"${CMAKE_GEN_ARGS[@]}"} \
+    ${CMAKE_EXTRA[@]+"${CMAKE_EXTRA[@]}"} \
     -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_SHARED_LIBS=OFF \
     -DCMAKE_C_FLAGS="-Wno-error" \
@@ -55,12 +62,17 @@ else
   echo "[skip] BoringSSL already built"
 fi
 
-# 2. nghttp2 (static libnghttp2.a)
+# 2. nghttp2 (force static libnghttp2.a, no DLL)
 if [[ ! -f "${TP_DIR}/nghttp2/build/lib/libnghttp2.a" ]]; then
-  echo "[deps] Building nghttp2..."
+  echo "[deps] Building nghttp2 (static)..."
   clone_repo "https://github.com/nghttp2/nghttp2.git" "${TP_DIR}/nghttp2" "${NGHTTP2_REF}" 0
-  cmake -S "${TP_DIR}/nghttp2" -B "${TP_DIR}/nghttp2/build" ${CMAKE_GEN_ARGS[@]+"${CMAKE_GEN_ARGS[@]}"} \
+  rm -rf "${TP_DIR}/nghttp2/build"
+  cmake -S "${TP_DIR}/nghttp2" -B "${TP_DIR}/nghttp2/build" \
+    ${CMAKE_GEN_ARGS[@]+"${CMAKE_GEN_ARGS[@]}"} \
+    ${CMAKE_EXTRA[@]+"${CMAKE_EXTRA[@]}"} \
     -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_SHARED_LIBS=OFF \
+    -DBUILD_STATIC_LIBS=ON \
     -DENABLE_LIB_ONLY=ON \
     -DENABLE_STATIC_LIB=ON \
     -DENABLE_SHARED_LIB=OFF \
@@ -74,8 +86,11 @@ fi
 if [[ ! -f "${TP_DIR}/nghttp3/build/lib/libnghttp3.a" ]]; then
   echo "[deps] Building nghttp3 (${NGHTTP3_TAG})..."
   clone_repo "https://github.com/ngtcp2/nghttp3.git" "${TP_DIR}/nghttp3" "${NGHTTP3_TAG}" 1
-  cmake -S "${TP_DIR}/nghttp3" -B "${TP_DIR}/nghttp3/build" ${CMAKE_GEN_ARGS[@]+"${CMAKE_GEN_ARGS[@]}"} \
+  cmake -S "${TP_DIR}/nghttp3" -B "${TP_DIR}/nghttp3/build" \
+    ${CMAKE_GEN_ARGS[@]+"${CMAKE_GEN_ARGS[@]}"} \
+    ${CMAKE_EXTRA[@]+"${CMAKE_EXTRA[@]}"} \
     -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_SHARED_LIBS=OFF \
     -DENABLE_LIB_ONLY=ON \
     -DENABLE_STATIC_LIB=ON \
     -DENABLE_SHARED_LIB=OFF \
@@ -93,8 +108,11 @@ if [[ ! -f "${TP_DIR}/ngtcp2/build/lib/libngtcp2.a" || ! -f "${TP_DIR}/ngtcp2/bu
   if command -v cygpath >/dev/null 2>&1; then
     BSSL_DIR="$(cygpath -m "${BSSL_DIR}")"
   fi
-  cmake -S "${TP_DIR}/ngtcp2" -B "${TP_DIR}/ngtcp2/build" ${CMAKE_GEN_ARGS[@]+"${CMAKE_GEN_ARGS[@]}"} \
+  cmake -S "${TP_DIR}/ngtcp2" -B "${TP_DIR}/ngtcp2/build" \
+    ${CMAKE_GEN_ARGS[@]+"${CMAKE_GEN_ARGS[@]}"} \
+    ${CMAKE_EXTRA[@]+"${CMAKE_EXTRA[@]}"} \
     -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_SHARED_LIBS=OFF \
     -DENABLE_LIB_ONLY=ON \
     -DENABLE_STATIC_LIB=ON \
     -DENABLE_SHARED_LIB=OFF \
