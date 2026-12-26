@@ -1,5 +1,7 @@
 # WarpMux
 
+<p align="center"><img src="logo.webp" alt="WarpMux" width="760"></p>
+
 [English](../README.md) | [中文](README.zh-CN.md) | Русский | [العربية](README.ar.md) | [Türkçe](README.tr.md) | [فارسی](README.fa.md)
 
 > **Примечание:** Этот файл создан с помощью автоматического перевода и может содержать неполные или неточные детали. По возможности исправьте неточности или обратитесь к [оригинальной английской версии README](../README.md).

@@ -1,5 +1,7 @@
 # WarpMux
 
+<p align="center"><img src="docs/logo.webp" alt="WarpMux" width="760"></p>
+
 English | [中文](docs/README.zh-CN.md) | [Русский](docs/README.ru.md) | [العربية](docs/README.ar.md) | [Türkçe](docs/README.tr.md) | [فارسی](docs/README.fa.md)
 
 `warpmux` is a compact native C11 Cloudflare WARP client (~3 MB static Windows build, `v1.1.0`). It runs local user-space HTTP/CONNECT (`127.0.0.1:8085`) and SOCKS5 (`127.0.0.1:8086`) proxies without needing a kernel TUN driver, root access, or administrator rights.

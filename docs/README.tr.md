@@ -1,5 +1,7 @@
 # WarpMux
 
+<p align="center"><img src="logo.webp" alt="WarpMux" width="760"></p>
+
 [English](../README.md) | [中文](README.zh-CN.md) | [Русский](README.ru.md) | [العربية](README.ar.md) | Türkçe | [فارسی](README.fa.md)
 
 > **Not:** Bu içerik otomatik çeviri ile oluşturulmuştur ve eksik veya hatalı ayrıntılar içerebilir. Mümkünse düzeltme katkısında bulunun veya [orijinal İngilizce README](../README.md) sürümünü okuyun.

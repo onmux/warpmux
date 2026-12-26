@@ -1,5 +1,7 @@
 # WarpMux
 
+<p align="center"><img src="logo.webp" alt="WarpMux" width="760"></p>
+
 [English](../README.md) | 中文 | [Русский](README.ru.md) | [العربية](README.ar.md) | [Türkçe](README.tr.md) | [فارسی](README.fa.md)
 
 `warpmux` 是一个紧凑的原生 C11 Cloudflare WARP 客户端(Windows 静态构建约 3 MB,版本 `v1.1.0`)。它在用户空间运行本地 HTTP/CONNECT(`127.0.0.1:8085`)和 SOCKS5(`127.0.0.1:8086`)代理,无需内核 TUN 驱动、root 权限或管理员权限。
